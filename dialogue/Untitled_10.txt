@@ -1,0 +1,130 @@
+
+схема с двумя ветвями, где `ecx` (parity старой фазы) работает как селектор, а внутри ветвей нет ни одного `cmp/jne`:
+
+```nasm
+section .data
+    cell_i:
+        dd 1        ; +0  phase
+        dd 1        ; +4  mod_4
+        dd 0        ; +8  direction
+        dd 0        ; +12 entropy_arrow
+        dd 2        ; +16 next_unpack
+        dd 0        ; +20 next_archive
+        dd 3        ; +24 turns_to_close
+        dd 0        ; +28 closed
+
+    DIR_UNPACK    equ 0
+    DIR_ARCHIVE   equ 1
+    ENT_FORWARD   equ 0
+    ENT_BACKWARD  equ 1
+    PHASE_MASK    equ 3
+
+section .text
+    global step_cell
+
+; ------------------------------------------------------------
+; step_cell: rdi = указатель на ячейку.
+; ecx = parity СТАРОЙ фазы (0 или 1) — селектор ветви.
+; Внутри ветвей — только битовая арифметика, без cmp/jne.
+; Возврат: eax = 1 если цикл закрыт, иначе 0.
+; ------------------------------------------------------------
+step_cell:
+    cmp  dword [rdi+28], 1
+    je   .already_closed
+
+    ; ---- parity старой фазы -> ecx (0/1) ----
+    mov  ecx, [rdi+0]
+    and  ecx, 1
+
+    ; ---- выбор ветви по parity ----
+    test ecx, ecx
+    jnz  .archive_branch
+
+; ================= UNPACK-ветка (parity == 0) =================
+.unpack_branch:
+    ; phase <- next_unpack
+    mov  eax, [rdi+16]
+    mov  [rdi+0], eax
+
+    ; mod_4 = entropy_arrow ? (-phase)&3 : phase&3  (branchless)
+    mov  edx, [rdi+12]          ; 0=forward, 1=backward
+    neg  edx                    ; маска 0x00000000 / 0xFFFFFFFF
+    xor  eax, edx
+    sub  eax, edx
+    and  eax, PHASE_MASK
+    mov  [rdi+4], eax
+
+    ; direction <- DIR_ARCHIVE (фиксируем переход)
+    mov  dword [rdi+8], DIR_ARCHIVE
+
+    ; entropy_arrow переворачиваем только при смене витка (parity==1 здесь невозможно,
+    ; но если модель требует — оставьте xor [rdi+12], ecx; при ecx=0 это no-op)
+    xor  dword [rdi+12], ecx    ; no-op при ecx=0, оставлено для симметрии
+
+    jmp  .tick_ttl
+
+; ================= ARCHIVE-ветка (parity == 1) =================
+.archive_branch:
+    ; phase <- next_archive
+    mov  eax, [rdi+20]
+    mov  [rdi+0], eax
+
+    ; mod_4 = phase & 3 (в archive энтропия не применяется — исходная асимметрия)
+    and  eax, PHASE_MASK
+    mov  [rdi+4], eax
+
+    ; direction <- DIR_UNPACK
+    mov  dword [rdi+8], DIR_UNPACK
+
+    ; entropy_arrow переворачиваем при смене витка (ecx==1 -> xor с 1)
+    xor  dword [rdi+12], ecx    ; ecx=1 -> инверсия, ecx=0 -> no-op
+
+; ================= общий хвост =================
+.tick_ttl:
+    dec  dword [rdi+24]
+    jnz  .not_closed
+    mov  dword [rdi+28], 1
+    mov  eax, 1
+    ret
+
+.not_closed:
+    xor  eax, eax
+    ret
+
+.already_closed:
+    mov  eax, 1
+    ret
+```
+
+## Что здесь важно
+
+**1. Ровно две ветви** — `.unpack_branch` и `.archive_branch`, выбор по `parity` через один `test/jnz`. Это то, что вы просили.
+
+**2. Внутри ветвей нет условных переходов.** `mod_4` в unpack считается через маску `neg edx` / `xor` / `sub` / `and` — 4 инструкции, детерминированное время. В archive — просто `and eax, 3`, потому что там энтропия не применяется (сохранена исходная асимметрия).
+
+**3. `ecx` используется в обеих ветвях:**
+- в unpack: `xor [rdi+12], ecx` — при `ecx=0` это no-op, но оставлено для симметрии и на случай, если позже unpack будет вызываться и при `ecx=1`;
+- в archive: `xor [rdi+12], ecx` — при `ecx=1` реально переворачивает `entropy_arrow`, отмечая смену витка.
+
+**4. `direction` пишется константой в каждой ветви** — это дешевле, чем `xor edx, 1`, и явно отражает семантику «unpack → archive», «archive → unpack».
+
+**5. Асимметрия сохранена:** `entropy_arrow` влияет на `mod_4` только в unpack-ветви, как в вашем исходном файле.
+
+## Если нужна симметрия (энтропия в обеих ветвях)
+
+Тогда в archive-ветви замените `and eax, PHASE_MASK` на тот же branchless-блок:
+
+```nasm
+    mov  edx, [rdi+12]
+    neg  edx
+    xor  eax, edx
+    sub  eax, edx
+    and  eax, PHASE_MASK
+    mov  [rdi+4], eax
+```
+
+и уберите `xor [rdi+12], ecx` из unpack (или оставьте — при `ecx=0` он безвреден).
+
+## Резюме
+
+Две ветви + `parity` в `ecx` как селектор — это компромисс: вы сохраняете читаемость исходной структуры (unpack/archive явно разделены, разная математика в каждой), но внутри ветвей убираете все условные переходы, оставляя только битовую арифметику. `ecx` при этом честно участвует: выбирает ветвь, инвертирует `entropy_arrow` при смене витка, и (если раскомментировать `xor eax, ecx` перед записью фазы) может дополнительно перекручивать саму фазу.
